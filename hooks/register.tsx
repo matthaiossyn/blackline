@@ -1,9 +1,32 @@
 import { atom, read, update } from 'claude-code'
 import type { EngineInterface, Register } from 'claude-code'
 
-import type { Deploy, DeployStatus, HudMode, Mission, Pulse, Tally, Usage, UsageWindow } from '../types'
+import type { Deploy, DeployStage, DeployStatus, HudMode, Mission, Pulse, StageRun, Tally, Usage, UsageWindow } from '../types'
 import { NO_CALLS, NO_TALLY, PULSE_HOLD_MS, channelOf, countsFor, tallyWith } from './channel'
-import { expectedMsOf, fractionOf, historyOf, historyWith, isDeployCommand, isLost, parseNotifications, textOf } from './deploy'
+import {
+  currentStageOf,
+  deployLogOf,
+  drawnDeployOf,
+  expectedMsOf,
+  historyOf,
+  historyWith,
+  isDeployCommand,
+  isDrawnBehind,
+  isLost,
+  logTargetsOf,
+  outputPathOf,
+  parseNotifications,
+  planMsOf,
+  planOf,
+  progressOf,
+  stageLabelOf,
+  stageRunOf,
+  stageRunsOf,
+  stageRunsWith,
+  stagesWith,
+  textOf,
+} from './deploy'
+import type { DeployLog, DrawnDeploy } from './deploy'
 import { backdropOf, hudOf } from './hud'
 import type { HudView } from './hud'
 import { LOOK, SCENE, UNPAINTED } from './look'
@@ -29,7 +52,7 @@ import { NO_USAGE, companionPortOf, drawnOf, usageWith, windowsFromCompanion, wi
 // Change a tag when the value's fields change: it declines what an earlier
 // version stored, which outlives a reload.
 const mission = atom({ plugin: 'blackline', key: 'mission' } as const, null, { shape: 'mission-1' })
-const deploy = atom({ plugin: 'blackline', key: 'deploy' } as const, null, { shape: 'deploy-1' })
+const deploy = atom({ plugin: 'blackline', key: 'deploy' } as const, null, { shape: 'deploy-2' })
 const jobs = atom({ plugin: 'blackline', key: 'jobs' } as const, [], { shape: 'jobs-1' })
 const turnStartedAt = atom({ plugin: 'blackline', key: 'turnStartedAt' } as const, null)
 const turnEndedAt = atom({ plugin: 'blackline', key: 'turnEndedAt' } as const, null)
@@ -70,6 +93,22 @@ const USAGE_POLL_MS = 60_000
 const COMPANION_WAIT_MS = 3_000
 
 const HISTORY_KEY = 'deployDurations'
+/** How long each stage of the finished deploys took, read from their logs. */
+const STAGE_HISTORY_KEY = 'deployStages'
+
+/**
+ * How long a deploy's log may hold none of its stamped lines before it is
+ * taken for a file this mod cannot read, and the deploy is timed as a whole.
+ * The script's first such line comes a few seconds in.
+ */
+const LOG_GRACE_MS = 45_000
+/** How long before a deploy's start its log may have last been written and still be its own: the redirection empties it as the command starts. */
+const LOG_FRESH_MS = 5_000
+/** The most a file read may be (the engine refuses more): a deploy's log is tens of kilobytes. */
+const LOG_MAX_BYTES = 4 * 1024 * 1024
+/** How many of the logs beside a deploy's own are read for their stages, newest first. */
+const PAST_LOGS_READ = 12
+
 const MODE_KEY = 'hudMode'
 const SCENE_KEY = 'scene'
 const MODES: readonly HudMode[] = ['full', 'compact', 'off']
@@ -303,12 +342,33 @@ async function setRetrace($: EngineInterface, retraceMs: number): Promise<void> 
   }
 }
 
+/** The deploy's figures in words, for the summary and the row above the prompt: its stage when one is followed. */
+function deployWordsOf(current: Deploy, now: number): { label: string; figure: string } {
+  const progress = progressOf(current, now)
+  const stage = current.stages[progress.stage]
+  const percent = `${Math.floor(progress.fraction * 100)}%`
+
+  if (stage === undefined) {
+    return {
+      label: 'Workshop deploy',
+      figure: `${percent} · ${progress.remainingMs > 0 ? `~${durationText(progress.remainingMs)} left` : `${durationText(progress.overMs)} over the usual ${durationText(current.expectedMs)}`}`,
+    }
+  }
+
+  return {
+    label: `Workshop deploy · ${progress.stage + 1}/${current.stages.length} ${stageLabelOf(stage.key)}`,
+    figure: `${percent} · ~${durationText(progress.remainingMs)} left${progress.overMs > 0 ? ` · ${durationText(progress.overMs)} over usual` : ''}`,
+  }
+}
+
 /** The HUD in words, for a reader that cannot see the drawing. */
 function summaryOf(view: HudView): string {
   const limits = view.usage.length === 0 ? '' : `. Used: ${view.usage.map(window => `${window.label} ${Math.round(window.percent)}%`).join(', ')}`
+  const words = view.deploy?.status === 'running' ? deployWordsOf(view.deploy, view.now) : null
+  const deploying = words === null ? '' : `. ${words.label}: ${words.figure}`
 
   if (view.mission === null) {
-    return `${view.turnStartedAt === null ? 'Ready' : 'Working'}${limits}`
+    return `${view.turnStartedAt === null ? 'Ready' : 'Working'}${deploying}${limits}`
   }
 
   const eta = etaOf(view.mission)
@@ -317,12 +377,130 @@ function summaryOf(view: HudView): string {
     `${view.mission.goal || 'Session'}: ` +
     `${view.mission.steps.filter(step => step.status === 'done').length} of ${view.mission.steps.length} steps done` +
     (eta === null ? '' : `, ${durationText(Math.abs(eta.at - view.now))} ${eta.at >= view.now ? 'left' : 'over'}`) +
+    deploying +
     limits
   )
 }
 
+/** The plan as a deploy starts it: the first stage begins with the script. */
+function startedPlanOf(plan: readonly DeployStage[], startedAt: number): DeployStage[] {
+  return plan.map((stage, index) => (index === 0 ? { ...stage, startedAt } : stage))
+}
+
+/** A log file's stages, or null for a file that is missing, too big to read or holds none. */
+async function logAt($: EngineInterface, path: string): Promise<DeployLog | null> {
+  const text = await $.fs.read(path).catch(() => null)
+
+  return typeof text === 'string' ? deployLogOf(text) : null
+}
+
+/**
+ * The deploy's log as it stands: the first of its files written since it
+ * started that holds its stamped lines. A file last written before is an
+ * earlier deploy's, and would show this one finished before it began.
+ */
+async function deployLogNow($: EngineInterface, current: Deploy): Promise<DeployLog | null> {
+  for (const path of current.logs) {
+    const stat = await $.fs.stat(path).catch(() => null)
+
+    if (stat !== null && stat.kind === 'file' && stat.size <= LOG_MAX_BYTES && stat.mtimeMs >= current.startedAt - LOG_FRESH_MS) {
+      const log = await logAt($, path)
+
+      if (log !== null) {
+        return log
+      }
+    }
+  }
+
+  return null
+}
+
+/**
+ * Takes the finished deploys' logs that sit beside the files a deploy is
+ * about to write into the stage history, and answers it. Read before the
+ * deploy runs: its redirection empties its own log, which until then is the
+ * last deploy's. A log read before is the same build and is not counted again.
+ */
+async function harvestLogs($: EngineInterface, targets: readonly string[]): Promise<StageRun[]> {
+  const folders = [...new Set(targets.map(path => path.slice(0, Math.max(0, path.lastIndexOf('/')))).filter(folder => folder !== ''))]
+  const listed = await Promise.all(
+    folders.map(async folder => (await $.fs.list(folder).catch(() => [])).map(entry => ({ ...entry, path: `${folder}/${entry.name}` }))),
+  )
+  const logs = listed
+    .flat()
+    .filter(entry => entry.kind === 'file' && /\.log$/i.test(entry.name) && entry.size > 0 && entry.size <= LOG_MAX_BYTES)
+    .sort((a, b) => b.mtimeMs - a.mtimeMs)
+    .slice(0, PAST_LOGS_READ)
+  const found = await Promise.all(
+    logs.map(async entry => {
+      const log = await logAt($, entry.path)
+
+      return log === null ? null : stageRunOf(log, entry.mtimeMs)
+    }),
+  )
+  const stored = await $.store.get(STAGE_HISTORY_KEY).catch(() => null)
+  const runs = stageRunsWith(
+    stored,
+    found.filter((run): run is StageRun => run !== null),
+  )
+
+  if (JSON.stringify(runs) !== JSON.stringify(stageRunsOf(stored))) {
+    await $.store.set(STAGE_HISTORY_KEY, runs).catch(() => undefined)
+  }
+
+  return runs
+}
+
+/** Whether a held deploy is still the running one a check began with: a later deploy, or its end, may have replaced it meanwhile. */
+function isStillRunning(held: Deploy | null, current: Deploy): held is Deploy {
+  return held !== null && held.startedAt === current.startedAt && held.status === 'running'
+}
+
+/** Moves a deploy on to the stage its log has reached. Answers whether it wrote, which redraws the HUD anyway. */
+async function followDeploy($: EngineInterface, current: Deploy, now: number): Promise<boolean> {
+  if (current.stages.length === 0) {
+    return false
+  }
+
+  const log = await deployLogNow($, current)
+
+  if (log === null) {
+    if (now - current.startedAt < LOG_GRACE_MS) {
+      return false
+    }
+
+    // Nothing this mod can read where its output goes: timed as a whole from here on.
+    await update($, deploy, held => (isStillRunning(held, current) ? { ...held, stages: [] } : held))
+
+    return true
+  }
+
+  if (JSON.stringify(stagesWith(current.stages, log, current.startedAt, now)) === JSON.stringify(current.stages)) {
+    return false
+  }
+
+  await update($, deploy, held => (isStillRunning(held, current) ? { ...held, stages: stagesWith(held.stages, log, held.startedAt, now) } : held))
+
+  return true
+}
+
+// What the backdrop last drew of the running deploy, noted as it draws, so
+// the timer can tell when a still's bar has fallen behind. The module's own:
+// a reload starts it over, which redraws once.
+let deployDrawn: DrawnDeploy | null = null
+
+/** Redraws the backdrop when the deploy it shows has moved a step on from what it drew; the CSS that moves it between redraws is lost on a still. */
+async function redrawIfBehind($: EngineInterface, current: Deploy, now: number): Promise<void> {
+  if (hasBackdrop && (await read($, hudMode)) === 'full' && isDrawnBehind(deployDrawn, current, now)) {
+    await update($, frame, count => (count + 1) % 1_000_000)
+  }
+}
+
 async function endDeploy($: EngineInterface, status: DeployStatus): Promise<void> {
   const now = await $.clock.now()
+  const before = await read($, deploy)
+  // Read once more for the stage it ended in and, when it finished, how long each took: the timer reads it only every few seconds.
+  const log = before !== null && before.status === 'running' && before.stages.length > 0 ? await deployLogNow($, before).catch(() => null) : null
   let ended: Deploy | null = null
 
   // Checked and set in one update: the notification and job-watch's state can
@@ -332,7 +510,9 @@ async function endDeploy($: EngineInterface, status: DeployStatus): Promise<void
       return current
     }
 
-    ended = { ...current, status, endedAt: now }
+    const stages = log !== null && before !== null && current.startedAt === before.startedAt ? stagesWith(current.stages, log, current.startedAt, now) : current.stages
+
+    ended = { ...current, status, endedAt: now, stages }
 
     return ended
   })
@@ -346,10 +526,19 @@ async function endDeploy($: EngineInterface, status: DeployStatus): Promise<void
   const took = durationText(now - done.startedAt)
 
   if (status === 'completed') {
+    const run = log === null ? null : stageRunOf(log, now)
+
     await $.store.set(HISTORY_KEY, historyWith(await $.store.get(HISTORY_KEY).catch(() => null), now - done.startedAt)).catch(() => undefined)
+
+    if (run !== null) {
+      await $.store.set(STAGE_HISTORY_KEY, stageRunsWith(await $.store.get(STAGE_HISTORY_KEY).catch(() => null), [run])).catch(() => undefined)
+    }
+
     $.ui.toast(`Workshop deploy finished in ${took}`)
   } else {
-    $.ui.toast(`Workshop deploy failed after ${took}`)
+    const stage = done.stages[currentStageOf(done.stages)]
+
+    $.ui.toast(`Workshop deploy failed after ${took}${stage === undefined ? '' : ` (${stageLabelOf(stage.key)})`}`)
   }
 }
 
@@ -398,6 +587,10 @@ async function tick($: EngineInterface): Promise<void> {
   } else if (isLost(current, now)) {
     await update($, deploy, held => (held !== null && held.startedAt === current.startedAt ? null : held))
   } else {
+    if (!(await followDeploy($, current, now))) {
+      await redrawIfBehind($, current, now)
+    }
+
     await update($, beat, count => (count + 1) % 1_000_000)
   }
 }
@@ -595,13 +788,25 @@ export const register: Register = (on, options) => {
       }
     }
 
-    const isDeploy = (call.tool === 'Bash' || call.tool === 'PowerShell') && typeof call.command === 'string' && isDeployCommand(call.command)
+    const command = (call.tool === 'Bash' || call.tool === 'PowerShell') && typeof call.command === 'string' ? call.command : ''
+    const isDeploy = command !== '' && isDeployCommand(command)
+    // The deploy's stages, each timed from the deploys before it; followed in its log once one is known.
+    let plan: DeployStage[] = []
 
     if (isDeploy) {
       const startedAt = await $.clock.now()
-      const expectedMs = expectedMsOf(historyOf(await $.store.get(HISTORY_KEY).catch(() => null)), deployMinutes)
+      const logs = logTargetsOf(command, await $.session.cwd().catch(() => ''))
+      const runs = await harvestLogs($, logs).catch(async () => stageRunsOf(await $.store.get(STAGE_HISTORY_KEY).catch(() => null)))
 
-      await update($, deploy, (): Deploy => ({ taskId: null, startedAt, expectedMs, status: 'running', endedAt: null }))
+      plan = planOf(runs, expectedMsOf(historyOf(await $.store.get(HISTORY_KEY).catch(() => null)), deployMinutes))
+
+      const expectedMs = planMsOf(plan)
+
+      await update(
+        $,
+        deploy,
+        (): Deploy => ({ taskId: null, startedAt, expectedMs, status: 'running', endedAt: null, stages: logs.length === 0 ? [] : startedPlanOf(plan, startedAt), logs }),
+      )
     }
 
     let ran: Awaited<ReturnType<typeof next>>
@@ -629,8 +834,18 @@ export const register: Register = (on, options) => {
         // Refused before it ran: there was no deploy.
         await update($, deploy, () => null)
       } else if (typeof taskId === 'string') {
-        // Backgrounded: it ends when its task notification arrives.
-        await update($, deploy, current => (current === null ? current : { ...current, taskId }))
+        // Backgrounded: it ends when its task notification arrives. Output it
+        // does not redirect goes to the task's own file, which is then its log.
+        const background = (ran.result as { backgroundOutputPath?: unknown } | undefined)?.backgroundOutputPath
+        const output = outputPathOf(ran.text ?? '') ?? (typeof background === 'string' ? background : null)
+
+        await update($, deploy, current => {
+          if (current === null || output === null || current.logs.includes(output)) {
+            return current === null ? current : { ...current, taskId }
+          }
+
+          return { ...current, taskId, logs: [...current.logs, output], stages: current.stages.length > 0 ? current.stages : startedPlanOf(plan, current.startedAt) }
+        })
       } else {
         await endDeploy($, ran.isError === true ? 'failed' : 'completed')
       }
@@ -703,6 +918,7 @@ export const register: Register = (on, options) => {
     const [view, drawing] = await Promise.all([viewOf($), read($, scene), read($, frame)])
 
     hasBackdrop = true
+    deployDrawn = view.deploy?.status === 'running' ? drawnDeployOf(view.deploy, view.now) : null
 
     return (
       <Svg
@@ -750,13 +966,18 @@ export const register: Register = (on, options) => {
     }
 
     if (current.status === 'failed') {
-      return <Text color="error">Workshop deploy failed after {took}</Text>
+      const stage = current.stages[currentStageOf(current.stages)]
+
+      return (
+        <Text color="error">
+          Workshop deploy failed after {took}
+          {stage === undefined ? '' : ` (${stageLabelOf(stage.key)})`}
+        </Text>
+      )
     }
 
-    const fraction = fractionOf(current, now)
-    const left = current.startedAt + current.expectedMs - now
-    const figure = `${Math.floor(fraction * 100)}% · ${left > 0 ? `~${durationText(left)} left` : `${durationText(-left)} over the usual ${durationText(current.expectedMs)}`}`
+    const { label, figure } = deployWordsOf(current, now)
 
-    return <Progress label="Workshop deploy" value={fraction} valueText={figure} />
+    return <Progress label={label} value={progressOf(current, now).fraction} valueText={figure} />
   })
 }

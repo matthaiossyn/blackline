@@ -30,6 +30,31 @@ export type Mission = {
 
 export type DeployStatus = 'running' | 'completed' | 'failed'
 
+/** The stages of the workshop deploy, in the order its log announces them. */
+export type DeployStageKey = 'prepare' | 'source' | 'builder' | 'deps' | 'next' | 'package' | 'upload' | 'live'
+
+/** One stage of a deploy: how long it usually takes, and when the deploy's log said it began. */
+export type DeployStage = {
+  key: DeployStageKey
+  /** How long it usually takes once it runs, from the deploys timed before. */
+  expectedMs: number
+  /** What it usually adds to a deploy that has not reached it: less than `expectedMs` for a stage that is often skipped. */
+  aheadMs: number
+  /** When it began, from the seconds its log line carries; null until the log reaches it. */
+  startedAt: number | null
+  /** The log said it was skipped (the dependency cache matched). */
+  isSkipped: boolean
+}
+
+/** One finished deploy's stages: seconds each took, 0 for one it skipped, absent for one it never had (a build-only run uploads nothing). */
+export type StageRun = {
+  /** The build it shipped (its BUILD_ID): a log read twice is one run. */
+  id: string
+  /** When it finished, to keep the newest. */
+  at: number
+  seconds: Partial<Record<DeployStageKey, number>>
+}
+
 /** One workshop deploy, from the shell call that started it to its end. */
 export type Deploy = {
   /** The background task the deploy runs as; null for one run in the foreground. */
@@ -39,6 +64,10 @@ export type Deploy = {
   expectedMs: number
   status: DeployStatus
   endedAt: number | null
+  /** Its stages in order, followed in its log; empty when no log can be followed, and the deploy is then timed as a whole against `expectedMs`. */
+  stages: DeployStage[]
+  /** The files its output may be going to: where its command redirects it, then its background task's output. */
+  logs: string[]
 }
 
 /** A running background job as the HUD lists it: a coarse copy that changes only when a job starts or ends. */

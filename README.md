@@ -65,7 +65,11 @@ Under the clock: the goal, then a strip with a segment for each step (white once
 
 The HUD gives way to the conversation as the window narrows: below 1672 px it keeps only the clock, and below 1388 px it is not drawn.
 
-**Deploy progress.** Running the workshop deploy (`scripts/deploy.ps1`, `scripts/deploy_fast.ps1`, or `npm run deploy…`) adds a `DEPLOY workshop` block to the HUD and a progress row above the prompt: percent done, time remaining, and a bar. The estimate is the median of the last seven successful deploys, starting from the configured usual time; the bar stops at 97% until the deploy itself reports it finished, then reads `done in 6m` or `failed after 2m` for a minute and a half. A `-BuildOnly` run is not a deploy and shows nothing.
+**Deploy progress.** Running the workshop deploy (`scripts/deploy.ps1`, `scripts/deploy_fast.ps1`, or `npm run deploy…`) adds a `DEPLOY workshop` block to the HUD and a progress row above the prompt (`Workshop deploy · 5/8 Building Next.js`, `51% · ~3m left`). A `-BuildOnly` run is not a deploy and shows nothing.
+
+The deploy is followed through its log: the file its command sends its output to (`> applogs/deploys/deploy.log`, `*>`, `tee`, `Out-File`), or the background task's own output when it is not redirected. The script stamps each phase `[+Ns]` and the Docker builder each step `[build +Ns]`, and those lines mark its eight stages: checking settings, staging source, syncing the build volume, installing packages (skipped on a dependency cache hit), building Next.js, packaging the artifact, uploading to Azure and going live. The HUD draws a strip with a segment per stage, each finished stage as long as it took and each to come as long as it usually takes, so the strip fills as far as the time spent; under it, the running stage with its usual time, amber once it runs long (`1m over usual`).
+
+Each stage's usual time is the median of the finished deploys that ran it. They are read from the logs beside the deploy's own as it starts (the log it overwrites is the last deploy's), and each deploy is added as it finishes; the twelve newest are kept. A stage no deploy has timed takes its share of the configured usual time. The time to go is the rest of the running stage and the usual time of each stage after it, so the bar moves evenly through a stage that keeps to time, jumps ahead when one ends early, and slows in one that runs long. It stops at 97% until the deploy itself reports it finished, then reads `done in 6m`, or `failed after 2m` with the stage it stopped in, for a minute and a half. A deploy whose log holds none of those lines after 45 seconds is timed as a whole, against the median of the last seven.
 
 **The spinner** carries the same figures while a turn runs: `· 2/5 · ~4m left`.
 
@@ -76,7 +80,7 @@ The desktop app decides whether a backdrop may move. It shows the drawing as a s
 | | Animated | Still |
 | --- | --- | --- |
 | Clock | Counts down or up | The time of day it is due (`16:20`, `ETA · 2/5`), or the time work started (`WORKING SINCE`) |
-| Deploy | Percent and time left, counting | `50% · due 16:24` |
+| Deploy | Percent and time left, counting; the running stage's segment filling | `50% · due 16:24`, redrawn every few percent and at each new stage |
 | A tool call | A pulse along its lane | The lane, node and name lit for six seconds, or until the next call |
 | A failed call | Node flashes red | Lane, node and name red for six seconds |
 | Lines drawn again | Each line grows frame by frame behind its lit point, 0.7 s after the one before | A redraw as they give way and one every 0.7 s after: each shows the lines so far, the one on its way out with its front lit where the moving drawing would have it, and those still to come missing |

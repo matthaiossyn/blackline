@@ -1,5 +1,6 @@
 import type { Deploy, HudMode, JobLine, Mission, Step, UsageWindow } from '../types'
-import { RUNNING_CAP, fractionOf } from './deploy'
+import { RUNNING_CAP, progressOf, stageLabelOf, stageSpansOf } from './deploy'
+import type { DeployProgress, StageSpan } from './deploy'
 import { EMBER } from './look'
 import { durationText, durationsOf, etaOf } from './mission'
 import { MOTION, live, phase, still } from './linework'
@@ -421,44 +422,181 @@ function ruleOf(y: number): string {
   return `<path d="M0 ${y}H${HUD.width}" class="h-line"/>`
 }
 
+/** The deploy's stage strip: the gap between stages, and the least a stage is drawn, so a stage of seconds still shows. */
+const STAGE_STRIP = { gap: 2, least: 3 } as const
+
+/**
+ * Segments across `width` on whole pixels, each as long as its weight's
+ * share, none shorter than `least`: the ones whose share would fall under it
+ * take the least, and the rest share what is left.
+ */
+function segmentsOf(weights: readonly number[], width: number, gap: number, least: number): { x: number; width: number }[] {
+  const room = width - gap * Math.max(0, weights.length - 1)
+  const short = new Set<number>()
+  const weightLeft = () => weights.reduce((sum, weight, index) => (short.has(index) ? sum : sum + Math.max(0, weight)), 0)
+
+  // Each pass can only add to the short ones, so it settles within one pass per segment.
+  for (let pass = 0; pass < weights.length; pass++) {
+    const left = room - least * short.size
+    const total = weightLeft()
+    const before = short.size
+
+    weights.forEach((weight, index) => {
+      if (!short.has(index) && (total <= 0 || (Math.max(0, weight) / total) * left < least)) {
+        short.add(index)
+      }
+    })
+
+    if (short.size === before) {
+      break
+    }
+  }
+
+  const left = room - least * short.size
+  const total = weightLeft()
+  let at = 0
+
+  return weights.map((weight, index) => {
+    const exact = short.has(index) || total <= 0 ? least : (Math.max(0, weight) / total) * left
+    const x = Math.round(at)
+
+    at += exact
+
+    const end = Math.round(at)
+
+    at += gap
+
+    return { x, width: Math.max(1, end - x) }
+  })
+}
+
+/** A deploy timed as a whole: one bar, filled as far as its share of the usual time. */
+function wholeBarOf(deploy: Deploy, progress: DeployProgress, y: number): string {
+  const color = deploy.status === 'completed' ? WHITE : deploy.status === 'failed' ? DANGER : EMBER
+  const moving = deploy.status === 'running' && progress.steadyMs > 0 ? `;animation:h-grow ${Math.round(progress.steadyMs)}ms linear both` : ''
+
+  return (
+    `<rect x="0" y="${y}" width="${HUD.width}" height="2" fill="#fff" fill-opacity=".14"/>` +
+    `<rect x="0" y="${y}" width="${HUD.width}" height="2" fill="${color}" ` +
+    `style="transform-box:fill-box;transform-origin:left;--h-from:${fixed(progress.fraction)};--h-to:${RUNNING_CAP};transform:scaleX(${fixed(progress.fraction)})${moving}"/>`
+  )
+}
+
+/**
+ * A deploy followed through its stages: a segment each, white once done
+ * (lit as it finishes and cooling, as a step does), ember while it runs and
+ * filling toward its usual end, dim until it starts.
+ */
+function stageStripOf(view: HudView, spans: readonly StageSpan[], progress: DeployProgress, y: number): string {
+  const layout = segmentsOf(
+    spans.map(span => span.ms),
+    HUD.width,
+    STAGE_STRIP.gap,
+    STAGE_STRIP.least,
+  )
+
+  return spans
+    .map((span, index) => {
+      const { x, width } = layout[index] ?? { x: 0, width: 0 }
+      const rect = (rest: string) => `<rect x="${x}" y="${y}" width="${width}" height="2" ${rest}/>`
+
+      if (span.state === 'done') {
+        return rect(`class="h-sealed"${span.doneAt === null ? '' : ` style="animation:h-seal 2600ms ease-out ${Math.min(0, span.doneAt - view.now)}ms both"`}`)
+      }
+
+      if (span.state === 'ahead') {
+        return rect('class="h-dim"')
+      }
+
+      // Fills toward the stage's usual end and holds there, until a redraw places it again.
+      const isMoving = span.state === 'running' && progress.steadyMs > 0 && span.ms > 0
+      const to = isMoving ? Math.min(1, span.filled + progress.steadyMs / span.ms) : span.filled
+
+      return (
+        rect('class="h-dim"') +
+        rect(
+          `fill="${span.state === 'failed' ? DANGER : EMBER}" style="transform-box:fill-box;transform-origin:left;` +
+            `--h-from:${fixed(span.filled)};--h-to:${fixed(to)};transform:scaleX(${fixed(span.filled)})` +
+            `${isMoving ? `;animation:h-grow ${Math.round(progress.steadyMs)}ms linear both` : ''}"`,
+        )
+      )
+    })
+    .join('')
+}
+
+/** The running stage, or the one a failed deploy stopped in, under the strip: its place, its name and its usual time. */
+function stageRowOf(view: HudView, deploy: Deploy, progress: DeployProgress, y: number): string {
+  const stage = deploy.stages[progress.stage]
+
+  if (stage === undefined || deploy.status === 'completed') {
+    return ''
+  }
+
+  const place = `${progress.stage + 1}/${deploy.stages.length}`
+  const labelX = fixed(place.length * 9.5 * ADVANCE + 7)
+  const name = esc(stageLabelOf(stage.key))
+
+  if (deploy.status === 'failed') {
+    return `<g fill="${DANGER}"><text x="0" y="${y}" class="h-num">${place}</text><text x="${labelX}" y="${y}" font-size="${TITLE_SIZE}">${name}</text></g>`
+  }
+
+  const note =
+    progress.overMs > 0
+      ? `<text x="${HUD.width}" y="${y}" font-size="10" fill="${AMBER}" text-anchor="end">${durationText(progress.overMs)} over usual</text>`
+      : `<text x="${HUD.width}" y="${y}" class="h-note" text-anchor="end">usual ${durationText(stage.expectedMs)}</text>`
+
+  return (
+    `<text x="0" y="${y}" class="h-num h-breathe" fill="${EMBER}" style="animation-delay:${phase(view.now, 2_400)}">${place}</text>` +
+    `<text x="${labelX}" y="${y}" font-size="${TITLE_SIZE}" fill="${WHITE}">${name}</text>` +
+    note
+  )
+}
+
 function deployOf(sheet: Sheet, view: HudView, deploy: Deploy, top: number): { svg: string; height: number } {
   const y = top + 12
   const barY = y + 9
   const label = `<text x="0" y="${y}" class="h-cap">DEPLOY</text><text x="56" y="${y}" font-size="11" fill="${SECOND}">workshop</text>`
-  const track = `<rect x="0" y="${barY}" width="${HUD.width}" height="2" fill="#fff" fill-opacity=".14"/>`
-  const bar = (color: string, fraction: number, moving = '') =>
-    `<rect x="0" y="${barY}" width="${HUD.width}" height="2" fill="${color}" ` +
-    `style="transform-box:fill-box;transform-origin:left;--h-from:${fixed(fraction)};transform:scaleX(${fixed(fraction)})${moving}"/>`
   const right = (text: string, color: string) => `<text x="${HUD.width}" y="${y}" font-size="11" fill="${color}" text-anchor="end">${esc(text)}</text>`
   const took = durationText((deploy.endedAt ?? view.now) - deploy.startedAt)
+  const progress = progressOf(deploy, view.now)
+  const spans = stageSpansOf(deploy, view.now)
+  const bar = spans.length > 0 ? stageStripOf(view, spans, progress, barY) : wholeBarOf(deploy, progress, barY)
+  const stageRow = stageRowOf(view, deploy, progress, barY + 15)
+  const height = stageRow === '' ? 30 : 46
 
   if (deploy.status === 'completed') {
-    return { svg: label + right(`done in ${took}`, WHITE) + track + bar(WHITE, 1), height: 30 }
+    return { svg: label + right(`done in ${took}`, WHITE) + bar, height }
   }
 
   if (deploy.status === 'failed') {
-    return { svg: label + right(`failed after ${took}`, DANGER) + track + bar(DANGER, fractionOf(deploy, view.now)), height: 30 }
+    return { svg: label + right(`failed after ${took}`, DANGER) + bar + stageRow, height }
   }
 
   const elapsed = Math.max(0, view.now - deploy.startedAt)
-  const fraction = fractionOf(deploy, view.now)
-  const toCapMs = Math.max(0, RUNNING_CAP * deploy.expectedMs - elapsed)
-  const percent = Math.floor(fraction * 100)
-  const onePercent = deploy.expectedMs / 100
+  const percent = Math.floor(progress.fraction * 100)
+  const onePercent = progress.spanMs / 100
+  // Only a deploy timed as a whole can be due and not done; a followed one is given time to go by its running stage.
+  const isLate = progress.dueAt <= view.now
   const size = 11
   const cell = CELL.width * size
-  const clockX = HUD.width - clockWidth(size) - (deploy.startedAt + deploy.expectedMs <= view.now ? ADVANCE * size + 2 : 0)
+  const clockX = HUD.width - clockWidth(size) - (isLate ? ADVANCE * size + 2 : 0)
   const percentX = clockX - 18 - cell * 2 - ADVANCE * size
   const digit = (span: number, x: number) =>
     rollerOf(
       sheet,
-      { count: 10, periodMs: onePercent * span, value: Math.floor(percent / span) % 10, intoMs: elapsed % (onePercent * span), isUp: true, runMs: toCapMs, startMs: 0 },
+      {
+        count: 10,
+        periodMs: onePercent * span,
+        value: Math.floor(percent / span) % 10,
+        intoMs: elapsed % (onePercent * span),
+        isUp: true,
+        runMs: progress.steadyMs,
+        startMs: 0,
+      },
       x,
       y,
       size,
     )
-
-  const due = deploy.startedAt + deploy.expectedMs
 
   return {
     svg:
@@ -466,12 +604,12 @@ function deployOf(sheet: Sheet, view: HudView, deploy: Deploy, top: number): { s
       live(
         `<g fill="${WHITE}">${digit(10, percentX)}${digit(1, percentX + cell)}` +
           `<text x="${fixed(percentX + cell * 2 + 1)}" y="${y}" font-size="${size}">%</text>` +
-          `${deadlineOf(sheet, due, view.now, clockX, y, size)}</g>`,
+          `${deadlineOf(sheet, progress.dueAt, view.now, clockX, y, size)}</g>`,
       ) +
-      still(right(`${percent}% · due ${timeOfDay(due)}`, due > view.now ? WHITE : AMBER)) +
-      track +
-      bar(EMBER, fraction, toCapMs > 0 ? `;animation:h-grow ${Math.round(toCapMs)}ms linear both` : ''),
-    height: 30,
+      still(right(`${percent}% · due ${timeOfDay(progress.dueAt)}`, isLate ? AMBER : WHITE)) +
+      bar +
+      stageRow,
+    height,
   }
 }
 
@@ -548,7 +686,7 @@ const STYLE =
   `@keyframes h-spin{to{transform:rotate(360deg)}}` +
   `@keyframes h-breathe{0%,100%{opacity:1}50%{opacity:.35}}` +
   `@keyframes h-fill{from{stroke-dashoffset:var(--h-from)}to{stroke-dashoffset:0}}` +
-  `@keyframes h-grow{from{transform:scaleX(var(--h-from))}to{transform:scaleX(${RUNNING_CAP})}}` +
+  `@keyframes h-grow{from{transform:scaleX(var(--h-from))}to{transform:scaleX(var(--h-to))}}` +
   `@keyframes h-in{from{opacity:0}to{opacity:1}}` +
   `@keyframes h-out{from{opacity:1}to{opacity:0}}` +
   `@keyframes h-cool{from{fill:${EMBER};color:${EMBER}}to{fill:${MUTED};color:${MUTED}}}` +

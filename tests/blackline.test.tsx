@@ -4,7 +4,28 @@ import type { On } from 'claude-code'
 
 import type { Deploy, Mission } from '../types'
 import { NO_TALLY, channelOf, countsFor, tallyWith } from '../hooks/channel'
-import { RUNNING_CAP, expectedMsOf, fractionOf, historyWith, isDeployCommand, isLost, parseNotifications } from '../hooks/deploy'
+import {
+  RUNNING_CAP,
+  deployLogOf,
+  drawnDeployOf,
+  expectedMsOf,
+  historyWith,
+  isDeployCommand,
+  isDrawnBehind,
+  isLost,
+  logTargetsOf,
+  outputPathOf,
+  parseNotifications,
+  planMsOf,
+  planOf,
+  progressOf,
+  stageRunOf,
+  stageRunsOf,
+  stageRunsWith,
+  stageSpansOf,
+  stagesWith,
+} from '../hooks/deploy'
+import type { DeployLog } from '../hooks/deploy'
 import { SEAT_INSET_FROM, backdropOf, hudOf } from '../hooks/hud'
 import type { HudView } from '../hooks/hud'
 import { phase, stretchOf, traceOf } from '../hooks/linework'
@@ -23,6 +44,94 @@ const ID = 'sess-1'
 
 const list = (...rows: [string, 'pending' | 'active' | 'done'][]) => rows.map(([title, status]) => ({ title, status }))
 const count = (text: string, part: string) => text.split(part).length - 1
+
+/** A deploy's log as the workshop script writes it: its phases, the builder's steps, and the output between them. */
+const DEPLOY_LOG = [
+  '> app@1.0.0 deploy:fast',
+  'Skipping Azure CLI login check.',
+  '[+6s] Deploying example-app with Docker-built fast artifact...',
+  '[+6s] Building mcp-server tool registry (dist) before staging...',
+  '[+8s] Staging source into D:\\work\\.deploy-cache\\fast-docker\\src...',
+  '\t  *EXTRA File \t\t    8675\tD:\\work\\.deploy-cache\\fast-docker\\src\\build.sh',
+  '[+15s] Linux dependency cache key: a1b2c3d4e5f6; starting the builder.',
+  'Builder runtime: v22.22.3 npm 10.9.8',
+  '[build +0s] Syncing source into the build volume...',
+  '[build +21s] Installing Linux dependencies with npm ci...',
+  'npm warn deprecated inflight@1.0.6: This module is not supported.',
+  '[build +58s] Building Next.js standalone bundle...',
+  '├ ƒ /api/items/[id]',
+  '[build +237s] Assembling standalone artifact...',
+  '[build +238s] Checking standalone script dependencies...',
+  '[build +249s] Docker-built standalone artifact is ready.',
+  '[+282s] Fast artifact ZIP: 89,963,822 bytes (85.8 MiB), BUILD_ID=x7Fq2LmN9pRtV4wYb8KcZ.',
+  '[+282s] Starting deployment...',
+  'WARNING: Deployment has completed successfully',
+  '[+358s] Deployment 6f1c2a7e-3b9d-4c58-a0e4-91d7b2c3f845 completed (Kudu received 2026-11-16T11:26:38Z, finished 2026-11-16T11:27:31Z).',
+  'Smoke check waiting (0s): build id: (404) Not Found.',
+  '[+398s] Smoke checks passed 40s after the deployment completed; runtime is serving BUILD_ID=x7Fq2LmN9pRtV4wYb8KcZ.',
+  '[+398s] Fast deploy complete for example-app.',
+]
+
+/** A deploy on a dependency cache hit: it skips npm ci. */
+const CACHED_LOG = [
+  '[+5s] Deploying example-app with Docker-built fast artifact...',
+  '[+5s] Building mcp-server tool registry (dist) before staging...',
+  '[+7s] Staging source into D:\\work\\.deploy-cache\\fast-docker\\src...',
+  '[+12s] Linux dependency cache key: 0f9e8d7c6b5a; starting the builder.',
+  '[build +0s] Syncing source into the build volume...',
+  '[build +6s] Linux node_modules cache matches dependency key 0f9e8d7c6b5adf00; skipping npm ci.',
+  '[build +6s] Building Next.js standalone bundle...',
+  '[build +120s] Assembling standalone artifact...',
+  '[build +131s] Docker-built standalone artifact is ready.',
+  '[+160s] Fast artifact ZIP: 89,796,253 bytes (85.6 MiB), BUILD_ID=c4chedBuild.',
+  '[+160s] Starting deployment...',
+  '[+230s] Deployment 0b1c2d3e completed (Kudu received 2026-11-15T09:00:00Z, finished 2026-11-15T09:01:10Z).',
+  '[+266s] Smoke checks passed 36s after the deployment completed; runtime is serving BUILD_ID=c4chedBuild.',
+  '[+266s] Fast deploy complete for example-app.',
+]
+
+/** A build-only run: it builds and zips the artifact and uploads nothing. */
+const BUILD_ONLY_LOG = [
+  '[+0s] Building mcp-server tool registry (dist) before staging...',
+  '[+2s] Staging source into D:\\work\\.deploy-cache\\fast-docker\\src...',
+  '[+3s] Linux dependency cache key: 0f9e8d7c6b5a; starting the builder.',
+  '[build +0s] Syncing source into the build volume...',
+  '[build +6s] Linux node_modules cache matches dependency key 0f9e8d7c6b5adf00; skipping npm ci.',
+  '[build +6s] Building Next.js standalone bundle...',
+  '[build +120s] Assembling standalone artifact...',
+  '[build +131s] Docker-built standalone artifact is ready.',
+  '[+136s] Fast artifact ZIP: 89,796,253 bytes (85.6 MiB), BUILD_ID=h3JsD6gPk1QaW9eTn5UyR.',
+  '[+136s] Build-only artifact ready: D:\\work\\.deploy-cache\\fast-docker\\out\\deploy_fast.zip (BUILD_ID=h3JsD6gPk1QaW9eTn5UyR).',
+]
+
+/** A log as far as the first line holding `line`, with the line ends PowerShell writes. */
+const logUpTo = (lines: readonly string[], line: string) => lines.slice(0, lines.findIndex(one => one.includes(line)) + 1).join('\r\n')
+
+function readLog(text: string): DeployLog {
+  const log = deployLogOf(text)
+
+  if (log === null) {
+    throw new Error('no stamped lines in the fixture')
+  }
+
+  return log
+}
+
+/** A deploy started at `startedAt` with its stages timed as the measured one was, followed as far as `log` goes. */
+function followedDeploy(startedAt: number, log: string | null, now: number): Deploy {
+  const plan = planOf([], 398_000)
+  const begun: Deploy = {
+    taskId: null,
+    startedAt,
+    expectedMs: planMsOf(plan),
+    status: 'running',
+    endedAt: null,
+    stages: plan.map((stage, index) => (index === 0 ? { ...stage, startedAt } : stage)),
+    logs: ['D:/work/deploy.log'],
+  }
+
+  return log === null ? begun : { ...begun, stages: stagesWith(begun.stages, readLog(log), startedAt, now) }
+}
 
 /** How often a lit lane's name is drawn: once for an animated backdrop and once for a still. At rest a lane has no name. */
 const LIT = 2
@@ -200,14 +309,168 @@ describe('a workshop deploy', () => {
     expect(historyWith([1, 2, 3, 4, 5, 6, 7], 8)).toEqual([2, 3, 4, 5, 6, 7, 8])
   })
 
-  test('never reads as finished until it is', () => {
-    const running: Deploy = { taskId: 'b1', startedAt: T0, expectedMs: 6 * MINUTE, status: 'running', endedAt: null }
+  test('timed as a whole, never reads as finished until it is', () => {
+    const running: Deploy = { taskId: 'b1', startedAt: T0, expectedMs: 6 * MINUTE, status: 'running', endedAt: null, stages: [], logs: [] }
 
-    expect(fractionOf(running, T0 + 3 * MINUTE)).toBe(0.5)
-    expect(fractionOf(running, T0 + 60 * MINUTE)).toBe(RUNNING_CAP)
-    expect(fractionOf({ ...running, status: 'completed', endedAt: T0 + MINUTE }, T0 + MINUTE)).toBe(1)
+    expect(progressOf(running, T0 + 3 * MINUTE)).toMatchObject({ fraction: 0.5, remainingMs: 3 * MINUTE, dueAt: T0 + 6 * MINUTE, stage: -1 })
+    expect(progressOf(running, T0 + 60 * MINUTE)).toMatchObject({ fraction: RUNNING_CAP, remainingMs: 0, overMs: 54 * MINUTE })
+    expect(progressOf({ ...running, status: 'completed', endedAt: T0 + MINUTE }, T0 + MINUTE).fraction).toBe(1)
+    expect(stageSpansOf(running, T0 + MINUTE)).toEqual([])
     expect(isLost(running, T0 + 23 * MINUTE)).toBe(false)
     expect(isLost(running, T0 + 25 * MINUTE)).toBe(true)
+  })
+
+  test('its log is read for where each stage began, on the deploy’s own clock', () => {
+    expect(deployLogOf(DEPLOY_LOG.join('\r\n'))).toEqual({
+      // The builder's steps placed by the phase that started the builder, 15 s in.
+      startedSec: { prepare: 0, source: 6, builder: 15, deps: 36, next: 73, package: 252, upload: 282, live: 358 },
+      skipped: [],
+      doneSec: 398,
+      buildId: 'x7Fq2LmN9pRtV4wYb8KcZ',
+    })
+    expect(deployLogOf(logUpTo(DEPLOY_LOG, 'Building Next.js'))).toEqual({
+      startedSec: { prepare: 0, source: 6, builder: 15, deps: 36, next: 73 },
+      skipped: [],
+      doneSec: null,
+      buildId: null,
+    })
+    expect(deployLogOf(CACHED_LOG.join('\n'))).toEqual({
+      startedSec: { prepare: 0, source: 5, builder: 12, next: 18, package: 132, upload: 160, live: 230 },
+      skipped: ['deps'],
+      doneSec: 266,
+      buildId: 'c4chedBuild',
+    })
+    // A build-only run never says it is done: it is no deploy.
+    expect(deployLogOf(BUILD_ONLY_LOG.join('\n'))).toMatchObject({ startedSec: { prepare: 0, source: 0, builder: 3, next: 9, package: 123 }, doneSec: null })
+    expect(deployLogOf('npm ERR! code ELIFECYCLE\nEXIT=1')).toBeNull()
+    expect(deployLogOf('')).toBeNull()
+  })
+
+  test('a finished deploy’s log gives each stage’s time, and an unfinished or build-only one none', () => {
+    expect(stageRunOf(readLog(DEPLOY_LOG.join('\n')), 5)).toEqual({
+      id: 'x7Fq2LmN9pRtV4wYb8KcZ',
+      at: 5,
+      seconds: { prepare: 6, source: 9, builder: 21, deps: 37, next: 179, package: 30, upload: 76, live: 40 },
+    })
+    // A skipped stage took no time.
+    expect(stageRunOf(readLog(CACHED_LOG.join('\n')), 5)?.seconds).toEqual({ prepare: 5, source: 7, builder: 6, deps: 0, next: 114, package: 28, upload: 70, live: 36 })
+    expect(stageRunOf(readLog(logUpTo(DEPLOY_LOG, 'Starting deployment')), 5)).toBeNull()
+    expect(stageRunOf(readLog(BUILD_ONLY_LOG.join('\n')), 5)).toBeNull()
+  })
+
+  test('each stage is timed by the median of the runs that had it, a stage most runs skip adding little ahead', () => {
+    const full = stageRunOf(readLog(DEPLOY_LOG.join('\n')), 1)
+    const cached = stageRunOf(readLog(CACHED_LOG.join('\n')), 2)
+    const noted = { id: 'n', at: 3, seconds: { deps: 0, next: 120 } }
+
+    if (full === null || cached === null) {
+      throw new Error('the fixtures are finished deploys')
+    }
+
+    const plan = planOf([full, cached, noted], 6.5 * MINUTE)
+    const of = (key: string) => plan.find(stage => stage.key === key)
+
+    expect(of('next')).toMatchObject({ expectedMs: 120_000, aheadMs: 120_000 })
+    // npm ci ran once in three: 37 s when it runs, nothing to expect of it ahead.
+    expect(of('deps')).toMatchObject({ expectedMs: 37_000, aheadMs: 0 })
+    // Timed by the two runs that uploaded.
+    expect(of('upload')).toMatchObject({ expectedMs: 73_000, aheadMs: 73_000 })
+
+    // Untimed, the stages share the configured time as the measured deploy did.
+    const fresh = planOf([], 398_000)
+
+    expect(fresh.map(stage => stage.expectedMs)).toEqual([6_000, 9_000, 21_000, 37_000, 179_000, 30_000, 76_000, 40_000])
+    expect(planMsOf(fresh)).toBe(398_000)
+  })
+
+  test('the stage history keeps each build once and the newest twelve, and drops what it cannot read', () => {
+    const run = { id: 'a', at: 1, seconds: { next: 100 } }
+    const many = Array.from({ length: 13 }, (_, index) => ({ id: `r${index}`, at: index, seconds: { next: 100 + index } }))
+
+    expect(stageRunsWith('garbage', [run])).toEqual([run])
+    expect(stageRunsWith([run], [{ ...run, at: 99, seconds: { next: 1 } }])).toEqual([run])
+    expect(stageRunsWith([], many).map(one => one.id)).toEqual(many.slice(1).map(one => one.id))
+    expect(stageRunsOf([{ id: 'x', at: 1, seconds: { warp: 3 } }, { id: 'y', at: 2, seconds: { next: -1 } }, null, run])).toEqual([run])
+  })
+
+  test('followed through its stages, it moves evenly through one that keeps time and slows in one that runs long', () => {
+    const building = logUpTo(DEPLOY_LOG, 'Building Next.js')
+
+    // 27 s into a build that usually takes 179 s, with packaging, upload and going live to come.
+    expect(progressOf(followedDeploy(T0, building, T0 + 100_000), T0 + 100_000)).toMatchObject({
+      remainingMs: 152_000 + 30_000 + 76_000 + 40_000,
+      dueAt: T0 + 398_000,
+      spanMs: 398_000,
+      steadyMs: 152_000,
+      stage: 4,
+      overMs: 0,
+    })
+    expect(Math.round(progressOf(followedDeploy(T0, building, T0 + 100_000), T0 + 100_000).fraction * 1e6)).toBe(Math.round((100 / 398) * 1e6))
+
+    // 30 s past its usual time the build is still given a tenth of it, and nothing moves until the log does.
+    expect(progressOf(followedDeploy(T0, building, T0 + 282_000), T0 + 282_000)).toMatchObject({
+      remainingMs: 17_900 + 146_000,
+      overMs: 30_000,
+      steadyMs: 0,
+    })
+
+    // On a cache hit npm ci is skipped, and its time no longer counts ahead.
+    const cacheHit = DEPLOY_LOG.map(line => line.replace('Installing Linux dependencies with npm ci...', 'Linux node_modules cache matches dependency key 2c00; skipping npm ci.'))
+
+    expect(progressOf(followedDeploy(T0, logUpTo(cacheHit, 'skipping npm ci'), T0 + 20_000), T0 + 20_000).remainingMs).toBe(16_000 + 179_000 + 30_000 + 76_000 + 40_000)
+    expect(progressOf({ ...followedDeploy(T0, building, T0), status: 'completed', endedAt: T0 + 400_000 }, T0 + 400_000)).toMatchObject({ fraction: 1, remainingMs: 0 })
+  })
+
+  test('its stages lie along the bar as long as each took or is expected to take, so the bar fills as far as the time spent', () => {
+    const now = T0 + 100_000
+    const spans = stageSpansOf(followedDeploy(T0, logUpTo(DEPLOY_LOG, 'Building Next.js'), now), now)
+
+    expect(spans.map(span => span.state)).toEqual(['done', 'done', 'done', 'done', 'running', 'ahead', 'ahead', 'ahead'])
+    expect(spans.map(span => span.ms)).toEqual([6_000, 9_000, 21_000, 37_000, 179_000, 30_000, 76_000, 40_000])
+    expect(spans[3]?.doneAt).toBe(T0 + 73_000)
+    expect(Math.round(spans.reduce((sum, span) => sum + span.ms * span.filled, 0))).toBe(100_000)
+
+    const finished = { ...followedDeploy(T0, DEPLOY_LOG.join('\n'), T0 + 400_000), status: 'completed' as const, endedAt: T0 + 400_000 }
+
+    expect(stageSpansOf(finished, T0 + 400_000).every(span => span.state === 'done')).toBe(true)
+    expect(stageSpansOf(finished, T0 + 400_000).at(-1)?.ms).toBe(42_000)
+  })
+
+  test('a still’s bar is redrawn once it is a few percent behind, or its due time has moved', () => {
+    const timed: Deploy = { taskId: null, startedAt: T0, expectedMs: 400_000, status: 'running', endedAt: null, stages: [], logs: [] }
+    const drawn = drawnDeployOf(timed, T0)
+
+    expect(isDrawnBehind(drawn, timed, T0 + 12_000)).toBe(false)
+    expect(isDrawnBehind(drawn, timed, T0 + 16_000)).toBe(true)
+    expect(isDrawnBehind(null, timed, T0)).toBe(true)
+    expect(isDrawnBehind(drawn, { ...timed, startedAt: T0 - 1 }, T0)).toBe(true)
+
+    // A stage running long moves its due time on while the percent barely moves.
+    const late = followedDeploy(T0, logUpTo(DEPLOY_LOG, 'Building Next.js'), T0 + 100_000)
+
+    expect(isDrawnBehind(drawnDeployOf(late, T0 + 260_000), late, T0 + 270_000)).toBe(false)
+    expect(isDrawnBehind(drawnDeployOf(late, T0 + 260_000), late, T0 + 285_000)).toBe(true)
+  })
+
+  test('its log is the file its command sends its output to', () => {
+    expect(logTargetsOf('mkdir -p applogs/deploys && npm run deploy:fast > applogs/deploys/deploy.log 2>&1; echo "EXIT=$?"', 'D:\\work')).toEqual([
+      'D:/work/applogs/deploys/deploy.log',
+    ])
+    expect(logTargetsOf('cd /d/workshop && npm run deploy:fast >> logs/deploy.log 2>&1', 'C:/elsewhere')).toEqual(['D:/workshop/logs/deploy.log'])
+    expect(logTargetsOf('npm run deploy:fast *> applogs\\deploys\\deploy.log; "EXIT=$LASTEXITCODE"', 'D:\\work')).toEqual(['D:/work/applogs/deploys/deploy.log'])
+    expect(logTargetsOf('npm run deploy:fast 2>&1 | Tee-Object -FilePath "D:\\logs\\deploy run.log"', 'D:\\work')).toEqual(['D:/logs/deploy run.log'])
+    expect(logTargetsOf('npm run deploy:fast 2>&1 | tee -a ../deploy.log', 'D:/work/app')).toEqual(['D:/work/deploy.log'])
+    expect(logTargetsOf('npm run deploy:fast > deploy.log 2>&1', '/home/me/work')).toEqual(['/home/me/work/deploy.log'])
+
+    // No file, or none that can be placed: the null device, a variable, past a `cd` to one, and Git Bash's own mounts.
+    expect(logTargetsOf('npm run deploy:fast > /dev/null 2>&1', 'D:/work')).toEqual([])
+    expect(logTargetsOf('npm run deploy:fast > "$LOG" 2>&1', 'D:/work')).toEqual([])
+    expect(logTargetsOf('cd "$ROOT" && npm run deploy:fast > deploy.log', 'D:/work')).toEqual([])
+    expect(logTargetsOf('npm run deploy:fast > /tmp/deploy.log', 'D:/work')).toEqual([])
+    expect(logTargetsOf('npm run deploy:fast', 'D:/work')).toEqual([])
+
+    expect(outputPathOf('Command running in background with ID: b9. Output is being written to: C:\\Temp\\claude\\tasks\\b9.output')).toBe('C:\\Temp\\claude\\tasks\\b9.output')
+    expect(outputPathOf('in background')).toBeNull()
   })
 
   test('ends on its own task notification', () => {
@@ -391,12 +654,38 @@ describe('the drawing', () => {
     expect(hudOf(view({ mission: applyFinish(mission, ID, T0 + MINUTE) })).marks).toContain('DONE · 3/3')
   })
 
-  test('a deploy shows its share of the usual time, and its end', () => {
-    const running: Deploy = { taskId: null, startedAt: T0 - 3 * MINUTE, expectedMs: 6 * MINUTE, status: 'running', endedAt: null }
+  test('a deploy timed as a whole shows its share of the usual time, and its end', () => {
+    const running: Deploy = { taskId: null, startedAt: T0 - 3 * MINUTE, expectedMs: 6 * MINUTE, status: 'running', endedAt: null, stages: [], logs: [] }
 
     expect(hudOf(view({ deploy: running })).marks).toContain('--h-from:0.5')
     expect(hudOf(view({ deploy: { ...running, status: 'completed', endedAt: T0 } })).marks).toContain('done in 3m')
     expect(hudOf(view({ deploy: { ...running, status: 'failed', endedAt: T0 } })).marks).toContain('failed after 3m')
+  })
+
+  test('a deploy followed through its stages draws a segment for each and names the one running', () => {
+    const followed = followedDeploy(T0 - 100_000, logUpTo(DEPLOY_LOG, 'Building Next.js'), T0)
+    const marks = hudOf(view({ deploy: followed })).marks
+
+    expect(marks).toContain('>5/8</text>')
+    expect(marks).toContain('>Building Next.js</text>')
+    expect(marks).toContain('usual 3m')
+    // Four stages done, the build's track under its fill, and three to come.
+    expect(count(marks, 'class="h-sealed"')).toBe(4)
+    expect(count(marks, 'class="h-dim"')).toBe(4)
+
+    // 78 s past the build's usual time.
+    expect(hudOf(view({ deploy: followed, now: T0 + 230_000 })).marks).toContain('>1m over usual</text>')
+
+    expect(hudOf(view({ deploy: { ...followed, status: 'failed', endedAt: T0 } })).marks).toMatch(
+      /<g fill="#e5484d"><text x="0" y="[\d.]+" class="h-num">5\/8<\/text><text [^>]*>Building Next\.js<\/text><\/g>/,
+    )
+
+    const finished = { ...followedDeploy(T0 - 400_000, DEPLOY_LOG.join('\n'), T0), status: 'completed' as const, endedAt: T0 }
+    const done = hudOf(view({ deploy: finished })).marks
+
+    expect(done).toContain('done in 7m')
+    expect(done).not.toContain('/8</text>')
+    expect(count(done, 'class="h-sealed"')).toBe(8)
   })
 
   test('where the backdrop is a still, a clock gives way to a time of day that stays true', () => {
@@ -407,7 +696,7 @@ describe('the drawing', () => {
     )
     expect(hudOf(view({ turnStartedAt: T0 - 5_000 })).marks).toMatch(/<g class="m-still"><text [^>]*>\d\d:\d\d<\/text><text [^>]*>WORKING SINCE<\/text><\/g>/)
 
-    const running: Deploy = { taskId: null, startedAt: T0 - 3 * MINUTE, expectedMs: 6 * MINUTE, status: 'running', endedAt: null }
+    const running: Deploy = { taskId: null, startedAt: T0 - 3 * MINUTE, expectedMs: 6 * MINUTE, status: 'running', endedAt: null, stages: [], logs: [] }
 
     expect(hudOf(view({ deploy: running })).marks).toMatch(/<g class="m-still"><text [^>]*>50% · due \d\d:\d\d<\/text><\/g>/)
     expect(backdropOf(sceneOf('relay', { now: T0, isWorking: false, turnStartedAt: null, turnEndedAt: null, pulse: null, tally: NO_TALLY.counts, stepDoneAt: null, retraceMs: 0 }), hudOf(view({})), FIELD)).toContain(
@@ -1207,6 +1496,131 @@ describe('in a session', () => {
 
     await clock.advance(2 * MINUTE)
     expect(await source($)).not.toContain('DEPLOY')
+  })
+
+  /**
+   * A folder of files the mod may list, stat and read, which a test rewrites
+   * as a deploy writes its log. Paths are held with forward slashes; the
+   * engine hands them over in the platform's own spelling.
+   */
+  function filesWorld(on: On, entries: [string, string, number][]) {
+    const files = new Map(entries.map(([path, text, mtimeMs]) => [path, { text, mtimeMs }]))
+    const slashed = (path: string) => path.replace(/\\/g, '/')
+    const found = (path: string) => {
+      const file = files.get(slashed(path))
+
+      if (file === undefined) {
+        throw new Error(`ENOENT: ${path}`)
+      }
+
+      return file
+    }
+
+    on('session.cwd', () => ({ value: 'D:\\work' }))
+    on('fs.list', ((_: unknown, e: { path: string }) => ({
+      value: [...files]
+        .filter(([path]) => path.startsWith(`${slashed(e.path)}/`))
+        .map(([path, file]) => ({ name: path.slice(slashed(e.path).length + 1), kind: 'file', size: file.text.length, mtimeMs: file.mtimeMs, isLink: false })),
+    })) as never)
+    on('fs.stat', ((_: unknown, e: { path: string }) => {
+      const file = found(e.path)
+
+      return { value: { kind: 'file', size: file.text.length, mtimeMs: file.mtimeMs, isLink: false } }
+    }) as never)
+    on('fs.read', ((_: unknown, e: { path: string }) => ({ value: found(e.path).text })) as never)
+
+    return files
+  }
+
+  const DAY = 24 * 60 * MINUTE
+  const LOGS = 'D:/work/applogs/deploys'
+  const ROUTINE = 'mkdir -p applogs/deploys && npm run deploy:fast > applogs/deploys/deploy.log 2>&1; echo "EXIT=$?"'
+
+  const notified = (taskId: string, status: string) =>
+    ({
+      door: 'queue',
+      origin: { kind: 'engine' },
+      uuid: `u-${taskId}`,
+      message: { type: 'user', role: 'user', content: [{ type: 'text', text: `<task-notification><task-id>${taskId}</task-id><status>${status}</status></task-notification>` }] },
+    }) as never
+
+  test('a deploy is followed through the stages its log reaches, each timed by the logs found beside it', async ($, on) => {
+    const files = filesWorld(on, [
+      [`${LOGS}/deploy.log`, DEPLOY_LOG.join('\n'), T0 - DAY],
+      [`${LOGS}/deploy-cached.log`, CACHED_LOG.join('\n'), T0 - 2 * DAY],
+      [`${LOGS}/buildonly-1.log`, BUILD_ONLY_LOG.join('\n'), T0 - 3 * DAY],
+      // Not a log, though it holds one: read, its build would make a third.
+      [`${LOGS}/notes.txt`, DEPLOY_LOG.join('\n').replaceAll('x7Fq2LmN9pRtV4wYb8KcZ', 'n0tALog'), T0 - DAY],
+    ])
+    const { world, clock } = await started($, on)
+    const next = DEPLOY_LOG.map(line => line.replaceAll('x7Fq2LmN9pRtV4wYb8KcZ', 'n3wBuild'))
+
+    world.nextTaskId = 'b9'
+    await $.tool.call({ tool: 'Bash', command: ROUTINE, run_in_background: true } as never)
+
+    // Until the log is written again it is the last deploy's, and says nothing of this one.
+    await clock.advance(4_000)
+    expect(await source($)).toContain('>1/8</text>')
+
+    // Its first phases, 8 s in.
+    files.set(`${LOGS}/deploy.log`, { text: logUpTo(next, 'Staging source'), mtimeMs: T0 + 8_000 })
+    await clock.advance(4_000)
+    expect(await source($)).toContain('>2/8</text>')
+
+    // The log as it stands 76 s in, read at the next tick.
+    await clock.advance(68_000)
+    files.set(`${LOGS}/deploy.log`, { text: logUpTo(next, 'Building Next.js'), mtimeMs: T0 + 76_000 })
+    await clock.advance(4_000)
+
+    const ui = await $.ui.mount(BACKDROP)
+    const svg = await ui.find({ type: 'Svg' })
+
+    await ui.unmount()
+
+    const drawn = String(svg?.props.source ?? '')
+
+    expect(drawn).toContain('>5/8</text>')
+    expect(drawn).toContain('>Building Next.js</text>')
+    // The last deploy's log, read before this one emptied it, timed the build at 179 s, and the deploy before it at 114 s.
+    expect(drawn).toContain('usual 2m')
+    expect(String(svg?.props.alt ?? '')).toContain('Workshop deploy · 5/8 Building Next.js: ')
+
+    await clock.advance(316_000)
+    files.set(`${LOGS}/deploy.log`, { text: next.join('\n'), mtimeMs: T0 + 396_000 })
+    await clock.advance(4_000)
+    await $.session.append(notified('b9', 'completed'))
+
+    expect(world.toasts).toEqual(['Workshop deploy finished in 7m'])
+
+    // Its stages were kept as it finished: with its log gone, the next deploy's build is timed by three runs, two of them 179 s.
+    files.delete(`${LOGS}/deploy.log`)
+    world.nextTaskId = 'b10'
+    await $.tool.call({ tool: 'Bash', command: ROUTINE, run_in_background: true } as never)
+    files.set(`${LOGS}/deploy.log`, { text: logUpTo(DEPLOY_LOG, 'Building Next.js'), mtimeMs: T0 + 400_001 })
+    await clock.advance(4_000)
+    expect(await source($)).toContain('usual 3m')
+  })
+
+  test('a deploy whose log never shows its stages is timed as a whole, and one that fails says where', async ($, on) => {
+    const files = filesWorld(on, [[`${LOGS}/deploy.log`, 'npm ERR! missing script: deploy:fast', T0]])
+    const { world, clock } = await started($, on)
+
+    world.nextTaskId = 'b1'
+    await $.tool.call({ tool: 'Bash', command: ROUTINE, run_in_background: true } as never)
+    await clock.advance(50_000)
+    expect(await source($)).toContain('DEPLOY')
+    expect(await source($)).not.toContain('/8</text>')
+    await $.session.append(notified('b1', 'failed'))
+    expect(world.toasts).toEqual(['Workshop deploy failed after 50s'])
+
+    files.set(`${LOGS}/deploy.log`, { text: logUpTo(DEPLOY_LOG, 'Staging source'), mtimeMs: T0 + 60_000 })
+    world.nextTaskId = 'b2'
+    await clock.advance(10_000)
+    await $.tool.call({ tool: 'Bash', command: ROUTINE, run_in_background: true } as never)
+    files.set(`${LOGS}/deploy.log`, { text: logUpTo(DEPLOY_LOG, 'Staging source'), mtimeMs: T0 + 64_000 })
+    await clock.advance(4_000)
+    await $.session.append(notified('b2', 'failed'))
+    expect(world.toasts.at(-1)).toBe('Workshop deploy failed after 4s (Staging source)')
   })
 
   test('/hud switches the HUD and says so', async ($, on) => {

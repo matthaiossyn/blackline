@@ -1,7 +1,7 @@
 {
   "name": "blackline",
-  "version": "0.7.0",
-  "description": "A black, hairline-drawn look for the Claude desktop app: a backdrop that draws each tool call as it happens, and a live session HUD with the plan's usage limits, the ETA, steps, running jobs and workshop deploy progress",
+  "version": "0.8.0",
+  "description": "A black, hairline-drawn look for the Claude desktop app: a backdrop that draws each tool call as it happens, and a live session HUD with the plan's usage limits, the ETA, steps, running jobs and a workshop deploy followed stage by stage",
   "author": {
     "name": "Matthaios"
   },

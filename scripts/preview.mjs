@@ -13,6 +13,7 @@ import { join } from 'node:path'
 register('./ts-resolve.mjs', import.meta.url)
 
 const { backdropOf, hudOf } = await import('../hooks/hud.ts')
+const { planOf } = await import('../hooks/deploy.ts')
 const { FIELD, sceneOf } = await import('../hooks/scene.ts')
 const { COMPANION_PORT, windowsFromCompanion } = await import('../hooks/usage.ts')
 
@@ -56,7 +57,22 @@ const mission = {
   etaAt: now + 4 * MINUTE + 32_000,
   finishedAt: null,
 }
-const deploy = { taskId: 'b1', startedAt: now - 3.4 * MINUTE, expectedMs: 6.5 * MINUTE, status: 'running', endedAt: null }
+// A deploy followed through its log, timed as the measured one was: where each
+// stage began, in seconds from its start, and how far it has `reached`.
+const plan = planOf([], 398_000)
+const STAGE_AT = { prepare: 0, source: 6, builder: 15, deps: 36, next: 73, package: 252, upload: 282, live: 358 }
+const followed = (startedAgo, reached, over = {}) => ({
+  taskId: 'b1',
+  startedAt: now - startedAgo,
+  expectedMs: 398_000,
+  status: 'running',
+  endedAt: null,
+  logs: ['D:/work/applogs/deploys/deploy.log'],
+  stages: plan.map(stage => ({ ...stage, startedAt: STAGE_AT[stage.key] <= reached ? now - startedAgo + STAGE_AT[stage.key] * 1000 : null })),
+  ...over,
+})
+// Building Next.js, 131 s into its usual 179.
+const deploy = followed(204_000, STAGE_AT.next)
 const jobs = [{ id: 'j1', label: 'Build the release bundle', startedAt: now - 72_000, etaMs: 4 * MINUTE }]
 // What the HUD is told, then what the scene alone is told: which drawing, the
 // latest tool call, the calls each lane has carried this turn, when the last
@@ -93,9 +109,14 @@ const states = {
     },
   },
   deploy: { ...base, mission, deploy, jobs },
-  'deploy-late': { ...base, mission, deploy: { ...deploy, startedAt: now - 7.2 * MINUTE } },
-  'deploy-done': { ...base, mission, deploy: { ...deploy, status: 'completed', startedAt: now - 6.2 * MINUTE, endedAt: now - 4_000 } },
-  'deploy-failed': { ...base, mission, deploy: { ...deploy, status: 'failed', startedAt: now - 2.1 * MINUTE, endedAt: now - 4_000 } },
+  // Packaging begun a moment ago: the build's segment lit as it finished, cooling.
+  'deploy-stage': { ...base, mission, deploy: followed(254_000, STAGE_AT.package) },
+  // The upload 74 s past its usual time.
+  'deploy-late': { ...base, mission, deploy: followed(432_000, STAGE_AT.upload) },
+  'deploy-done': { ...base, mission, deploy: followed(402_000, STAGE_AT.live, { status: 'completed', endedAt: now - 4_000 }) },
+  'deploy-failed': { ...base, mission, deploy: followed(310_000, STAGE_AT.upload, { status: 'failed', endedAt: now - 4_000 }) },
+  // A deploy whose log cannot be followed, timed as a whole.
+  'deploy-timed': { ...base, mission, deploy: { taskId: 'b1', startedAt: now - 3.4 * MINUTE, expectedMs: 6.5 * MINUTE, status: 'running', endedAt: null, stages: [], logs: [] } },
   compact: { ...base, mode: 'compact', mission },
   off: { ...base, mode: 'off', mission },
   // Moments that pass in a second, drawn part-way through.
