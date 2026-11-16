@@ -1,0 +1,3 @@
+# Written by the engine at every load: its API declarations for the editor.
+.claude-plugin/types/
+node_modules/
