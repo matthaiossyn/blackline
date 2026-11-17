@@ -167,10 +167,18 @@ export function tracesOf(bus: Bus): Trace[] {
  * wrong number, and for a pulse a streak stuck at its start. So a mark that
  * only makes sense moving goes in `live`, hidden until an animation shows it,
  * and what stands in for it in a still goes in `still`, shown until an
- * animation hides it. Where animations run, both have flipped within a frame.
+ * animation hides it.
+ *
+ * Where animations run, the swap is over before the first frame: it is set
+ * further back than its own length, so it has ended the moment the drawing
+ * appears. A swap that began with the drawing left its first frame on the
+ * still layer, and every redraw (each tool call, each step of a line drawn
+ * again) flashed the still for a frame: the clock read as a time of day in
+ * place of its countdown, and the latest call's lane was lit whole while the
+ * animated lane was still growing back.
  */
 export const MOTION =
-  `.m-live{visibility:hidden;animation:m-show 1ms linear both}.m-still{animation:m-hide 1ms linear both}` +
+  `.m-live{visibility:hidden;animation:m-show 1ms linear -1s both}.m-still{animation:m-hide 1ms linear -1s both}` +
   `@keyframes m-show{to{visibility:visible}}@keyframes m-hide{to{visibility:hidden}}` +
   `@media (prefers-reduced-motion:reduce){.m-live,.m-still{animation:none}}`
 

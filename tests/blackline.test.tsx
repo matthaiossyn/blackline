@@ -28,7 +28,7 @@ import {
 import type { DeployLog } from '../hooks/deploy'
 import { SEAT_INSET_FROM, backdropOf, hudOf } from '../hooks/hud'
 import type { HudView } from '../hooks/hud'
-import { phase, stretchOf, traceOf } from '../hooks/linework'
+import { MOTION, phase, stretchOf, traceOf } from '../hooks/linework'
 import { LOOK, UNPAINTED } from '../hooks/look'
 import { applyAdvance, applyFinish, applyMarks, applyReport, applySteps, durationText, etaOf, paceOf, reportOf, stepInputsOf } from '../hooks/mission'
 import { companionMissionOf, jobEndOf, jobLinesOf, missionWith } from '../hooks/neighbours'
@@ -700,7 +700,7 @@ describe('the drawing', () => {
 
     expect(hudOf(view({ deploy: running })).marks).toMatch(/<g class="m-still"><text [^>]*>50% · due \d\d:\d\d<\/text><\/g>/)
     expect(backdropOf(sceneOf('relay', { now: T0, isWorking: false, turnStartedAt: null, turnEndedAt: null, pulse: null, tally: NO_TALLY.counts, stepDoneAt: null, retraceMs: 0 }), hudOf(view({})), FIELD)).toContain(
-      '.m-live{visibility:hidden;animation:m-show 1ms linear both}.m-still{animation:m-hide 1ms linear both}',
+      '.m-live{visibility:hidden;animation:m-show 1ms linear -1s both}.m-still{animation:m-hide 1ms linear -1s both}',
     )
   })
 
@@ -866,6 +866,38 @@ describe('the scenes', () => {
   test('a loop stays where the clock puts it across redraws', () => {
     expect(phase(25_000, 10_000)).toBe('-5.000s')
     expect(phase(35_000, 10_000)).toBe('-5.000s')
+  })
+
+  test('a redraw shows the animated layer from its first frame: the swap from the still is over before it', () => {
+    for (const layer of ['m-live', 'm-still']) {
+      const [, duration, delay, unit] = new RegExp(`\\.${layer}\\{[^}]*animation:m-(?:show|hide) (\\d+)ms linear (-?[\\d.]+)(ms|s) both`).exec(MOTION) ?? []
+      const delayMs = Number(delay) * (unit === 's' ? 1_000 : 1)
+
+      // A swap starting with the drawing left its first frame on the still: the clock as a time of day, the last call's lane lit whole.
+      expect(Number.isFinite(delayMs) && delayMs + Number(duration) <= 0).toBe(true)
+    }
+
+    // With animations off, as the app has them for a still, the live layer stays hidden.
+    expect(MOTION).toContain('.m-live{visibility:hidden;')
+  })
+
+  test('a call on a lane being drawn again waits for its line to grow back, and a still lights the lane once it is whole', () => {
+    // 1.85 s into a cycle, EXEC is 450 of its 1009 ms grown: a call on it now leaves the spark in 559 ms.
+    const at = CYCLE + RETRACE + 1_850
+    const fired = sceneOf('relay', { ...working, now: at, pulse: { channel: 'exec', at, failedAt: null } }).marks
+
+    expect(fired).toMatch(/r-comet[^>]*animation-delay:559ms/)
+    // READ is whole by then: its call goes at once.
+    expect(sceneOf('relay', { ...working, now: at, pulse: { channel: 'read', at: at - 300, failedAt: null } }).marks).toMatch(/r-comet[^>]*animation-delay:-300ms/)
+
+    // A still shows EXEC growing back, not lit whole over it, and lights it once it is whole.
+    expect(withoutLive(fired)).not.toContain('r-held')
+    expect(withoutLive(sceneOf('relay', { ...working, now: at + 600, pulse: { channel: 'exec', at, failedAt: null } }).marks)).toContain('r-held')
+
+    // A call failing on it then flashes red once it is whole.
+    expect(sceneOf('relay', { ...working, now: at, pulse: { channel: 'exec', at: at - 10_000, failedAt: at } }).marks).toContain(
+      'fill="#e5484d" style="animation:r-flash 1800ms ease-out 559ms both"',
+    )
   })
 
   test('each tool has its channel, and what is not the session’s own reaches outside it', () => {

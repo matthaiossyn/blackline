@@ -255,20 +255,49 @@ function waitOf(wire: Wire): number {
   return wire.turn * RETRACE.staggerMs
 }
 
+/** How far into its own cycle a wire is `at`: 0 as its turn begins. */
+function intoOf(wire: Wire, at: number, retraceMs: number): number {
+  return (((at - startOf(wire, retraceMs)) % retraceMs) + retraceMs) % retraceMs
+}
+
 /**
  * How much of a wire is drawn at this moment, from 0 to 1: nothing from when
  * its group starts until its own turn, then as far as `GROW` has its front by
  * now. Null while it is at rest, whole.
  */
 function grownOf(wire: Wire, view: SceneView): number | null {
-  const into = (view.now - startOf(wire, view.retraceMs)) % view.retraceMs
+  const into = intoOf(wire, view.now, view.retraceMs)
   const growMs = growMsOf(wire)
 
-  if (into >= 0 && into < growMs) {
+  if (into < growMs) {
     return grownAt(into / growMs)
   }
 
   return into >= view.retraceMs - waitOf(wire) ? 0 : null
+}
+
+/**
+ * When a lane is whole for a call made `at`: at once, unless the lane is
+ * being drawn again (given way, or growing back), and then when its line
+ * reaches the node. A pulse sent up a lane that was not there ran over empty
+ * ground, and its node and name lit orange before the line had grown back to
+ * them; the call's light now waits for the line.
+ */
+function wholeAtOf(lane: Lane, at: number, retraceMs: number): number {
+  const wire = WIRES.find(one => one.lane === lane)
+
+  if (wire === undefined || retraceMs <= 0) {
+    return at
+  }
+
+  const into = intoOf(wire, at, retraceMs)
+  const growMs = growMsOf(wire)
+
+  if (into < growMs) {
+    return at + growMs - into
+  }
+
+  return into >= retraceMs - waitOf(wire) ? at + retraceMs - into + growMs : at
 }
 
 /**
@@ -391,6 +420,8 @@ function lit(lane: Lane, color: string, flashMs: number, afterMs: number): strin
  * The latest call as a still shows it: its lane and node lit, red if the call
  * failed, for as long as the session holds the pulse. The whole lane, because
  * a still has no pulse travelling it to say where the node's light came from.
+ * While the lane is being drawn again the still shows it growing back, and
+ * lights it once it is whole.
  */
 function heldOf(view: SceneView): string {
   const pulse = view.pulse
@@ -402,7 +433,7 @@ function heldOf(view: SceneView): string {
 
   const since = view.now - (pulse.failedAt ?? pulse.at)
 
-  if (since < 0 || since >= PULSE_HOLD_MS) {
+  if (since < 0 || since >= PULSE_HOLD_MS || wholeAtOf(lane, view.now, view.retraceMs) > view.now) {
     return ''
   }
 
@@ -426,10 +457,11 @@ function pulseOf(view: SceneView): string {
   }
 
   const parts: string[] = []
-  const since = view.now - pulse.at
+  // From when the pulse leaves the spark: a lane being drawn again is waited for, so `since` is negative until then.
+  const since = view.now - wholeAtOf(lane, pulse.at, view.retraceMs)
   const travelMs = travelMsOf(lane.trace)
 
-  if (since >= 0 && since < travelMs + FLASH_MS) {
+  if (view.now >= pulse.at && since < travelMs + FLASH_MS) {
     parts.push(
       once(ringAt([SPARK.x, SPARK.y], SPARK.ring, EMBER), 'r-burst', 450, -since, ';--r-grow:1.5'),
       // A wide faint run under a thin bright one reads as glow, with no filter to pay for.
@@ -440,8 +472,10 @@ function pulseOf(view: SceneView): string {
     )
   }
 
-  if (pulse.failedAt !== null && view.now - pulse.failedAt >= 0 && view.now - pulse.failedAt < FAIL_MS) {
-    parts.push(lit(lane, DANGER, FAIL_MS, pulse.failedAt - view.now))
+  const failsAt = pulse.failedAt === null ? null : wholeAtOf(lane, pulse.failedAt, view.retraceMs)
+
+  if (pulse.failedAt !== null && failsAt !== null && view.now >= pulse.failedAt && view.now - failsAt < FAIL_MS) {
+    parts.push(lit(lane, DANGER, FAIL_MS, failsAt - view.now))
   }
 
   return parts.join('')

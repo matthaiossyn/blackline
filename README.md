@@ -37,7 +37,7 @@ What happens in `relay`, and when:
 | Event | Drawing |
 | --- | --- |
 | A turn starts | The spark's rays are struck one after another and a ring leaves it, and the four brackets about the spark close on it; the rays stay ember and an orbit turns round the spark for as long as the turn runs |
-| A tool call | A pulse leaves the spark, runs its lane and lights the node and the lane's name at the end; the lane gains a tick |
+| A tool call | A pulse leaves the spark, runs its lane and lights the node and the lane's name at the end; the lane gains a tick. On a lane that is being drawn again the pulse waits until the line is whole |
 | A call fails | Its node and name light red |
 | A step of the task list finishes | The five nodes flash white in a run, nearest first |
 | A turn ends | The rays cool back to white and the brackets stand off again |
@@ -83,7 +83,7 @@ The desktop app decides whether a backdrop may move. It shows the drawing as a s
 | Deploy | Percent and time left, counting; the running stage's segment filling | `50% · due 16:24`, redrawn every few percent and at each new stage |
 | A tool call | A pulse along its lane | The lane, node and name lit for six seconds, or until the next call |
 | A failed call | Node flashes red | Lane, node and name red for six seconds |
-| Lines drawn again | Each line grows frame by frame behind its lit point, 0.7 s after the one before | A redraw as they give way and one every 0.7 s after: each shows the lines so far, the one on its way out with its front lit where the moving drawing would have it, and those still to come missing |
+| Lines drawn again | Each line grows frame by frame behind its lit point, 0.7 s after the one before | A redraw as they give way and one every 0.7 s after: each shows the lines so far, the one on its way out with its front lit where the moving drawing would have it, and those still to come missing. A lane a call has lit is lit once its line is whole |
 | A turn running | Ember rays that flicker, an orbit that turns, faster ember signals, the brackets closing on the spark | Ember rays and the orbit, at rest, and the brackets closed |
 | The turn's tally | Ticks on each lane | The same |
 | Usage | Percent used and the time each window resets | The same: a reset is told as a time of day, never a countdown |
