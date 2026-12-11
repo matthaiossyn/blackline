@@ -4,11 +4,20 @@ A black, hairline-drawn look for the Claude desktop app. The backdrop is a small
 
 ## Installing
 
-From the `claude-mods` marketplace this folder belongs to, read in place:
+Blackline is a Claude Code plugin, and this repository is its marketplace:
 
 ```
-claude plugin marketplace add D:\claude-mods
-claude plugin install blackline@claude-mods
+claude plugin marketplace add matthaiossyn/blackline
+claude plugin install blackline@blackline
+```
+
+It is drawn from the next session the desktop app starts. It needs nothing else: [Claude Companion](#where-the-numbers-come-from) adds each model's weekly limit to the usage rows and the job-watch mod adds the running jobs, where they are installed.
+
+To take a newer version:
+
+```
+claude plugin marketplace update blackline
+claude plugin update blackline@blackline
 ```
 
 ## What it draws

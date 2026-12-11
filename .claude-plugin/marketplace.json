@@ -1,0 +1,14 @@
+{
+  "name": "blackline",
+  "owner": {
+    "name": "Matthaios"
+  },
+  "description": "Blackline: a black, hairline-drawn look and live session HUD for the Claude desktop app",
+  "plugins": [
+    {
+      "name": "blackline",
+      "source": "./",
+      "description": "A black, hairline-drawn look for the Claude desktop app: a backdrop that draws each tool call as it happens, and a live session HUD with the plan's usage limits, the ETA, steps, running jobs and a workshop deploy followed stage by stage"
+    }
+  ]
+}
